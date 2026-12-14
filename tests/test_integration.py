@@ -233,7 +233,21 @@ async def test_autotune_start_cancel_and_apply(hass: HomeAssistant) -> None:
     await obj.async_start_autotune()
     obj.tuner.state = DONE
     obj.tuner.mode = "heat"
-    obj.tuner.result = TuneResult("heat", 2.2, 0.7, "integrating", None, 1.8, None, 6.0, 0.97, 20.0, 1.0, 0.4, 40)
+    obj.tuner.result = TuneResult(
+        mode="heat",
+        kp=2.2,
+        ki=0.7,
+        model="integrating",
+        gain=None,
+        slope=1.8,
+        tau_minutes=None,
+        theta_minutes=6.0,
+        r2=0.97,
+        hz_gain=20.0,
+        hz_delay_minutes=1.0,
+        baseline_demand=0.4,
+        samples=40,
+    )
     await obj._async_control()
     await hass.async_block_till_done()
     assert entry.options["heat_kp"] == 2.2
