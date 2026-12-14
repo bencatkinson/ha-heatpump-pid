@@ -50,6 +50,8 @@ R_DEFROST = "defrost"
 R_DISCHARGE = "discharge_limit"
 R_FALLBACK = "fallback"
 R_AUTOTUNE = "autotune"
+R_TOO_WARM = "too_warm"  # heat: room well over target, unit held hard off
+R_TOO_COOL = "too_cool"  # cool: room well under target, unit held hard off
 
 
 @dataclass
@@ -64,6 +66,9 @@ class ControllerParams:
     restart_hysteresis: float = 0.3  # room must be this far off target to restart
     idle_margin: float = 0.5  # hold demand this far above the learned stop point
     off_margin: float = 1.5  # demand this far below stop point to stop the compressor
+    # Room past target by restart_hysteresis + this: send the setpoint limit so
+    # the unit stops even if our learned stop point is still wrong.
+    hard_off_margin: float = 0.3
     max_boost: float = 4.0  # demand cap above idle
     min_run_s: float = 600.0
     min_off_s: float = 300.0
@@ -74,6 +79,11 @@ class ControllerParams:
     discharge_limit: float = 90.0  # °C; no more demand above this
     defrost_coil_margin: float = 0.0  # heat: indoor coil below room+margin = defrost
     probe_rate: float = 1.0  # °C/hour to move a threshold the unit is ignoring
+    # Effort strategy (effort.py): room PI -> effort 0..1 -> setpoint integrator.
+    effort_kp: float = 0.4  # effort per °C of room error
+    effort_ki: float = 0.3  # effort per °C·hour of room error
+    sp_rate: float = 3.0  # °C of setpoint per hour per unit of effort error
+    effort_tau_s: float = 300.0  # smoothing of the measured effort
     # Per-mode gains written by the auto-tuner. None = use kp/ki/kff above.
     heat_kp: float | None = None
     heat_ki: float | None = None
@@ -105,6 +115,11 @@ class ModeLearning:
     start_threshold: float = 1.0  # demand at which it starts again
     stops_seen: int = 0
     starts_seen: int = 0
+    # Effort strategy
+    min_effort: float = 0.0  # lowest settled running effort seen
+    hold_setpoint: float | None = None  # setpoint that held the room
+    stop_setpoint: float | None = None  # setpoint it stopped by itself at
+    start_offset: float = 3.0  # start this far below hold_setpoint after a long off
 
 
 @dataclass
@@ -112,6 +127,7 @@ class Learned:
     heat: ModeLearning = field(default_factory=ModeLearning)
     cool: ModeLearning = field(default_factory=ModeLearning)
     max_hz: float = 0.0
+    max_power: float = 0.0
 
     def mode(self, mode: str) -> ModeLearning:
         return self.heat if mode == HEAT else self.cool
@@ -123,7 +139,7 @@ class Learned:
     def from_dict(cls, data: dict[str, Any] | None) -> Learned:
         if not data:
             return cls()
-        out = cls(max_hz=float(data.get("max_hz", 0.0)))
+        out = cls(max_hz=float(data.get("max_hz", 0.0)), max_power=float(data.get("max_power", 0.0)))
         for name in MODES:
             raw = data.get(name) or {}
             known = {k: v for k, v in raw.items() if k in ModeLearning.__dataclass_fields__}
@@ -166,6 +182,9 @@ class Decision:
     d: float = 0.0
     ff: float = 0.0
     idle: float = 0.0
+    # The unit should be fully off. Some units ignore even the setpoint limit
+    # and keep cycling the compressor, so the entity switches their mode off.
+    unit_off: bool = False
 
 
 def _ema(old: float, new: float, count: int, alpha: float = 0.3) -> float:
@@ -195,6 +214,12 @@ class SetpointController:
         self._on_since: float | None = None
         self._off_since: float | None = None
         self._defrosting = False
+        self._start_requested = False  # we last asked the unit to start
+        self._run_requested = False  # the current run was one we asked for
+        self._hard_off = False  # last command was the hard-off setpoint
+        self._hard_off_since: float | None = None
+        self._floor_since: float | None = None  # running while we sent the floor
+        self._floor_demand: float | None = None
         # Rolling samples for diagnostics and the step 4 auto-tuner.
         self.history: deque[dict[str, Any]] = deque(maxlen=history_len)
 
@@ -208,6 +233,7 @@ class SetpointController:
         self._last_cmd = None
         self._last_demand = None
         self._defrosting = False
+        self._hard_off = False
 
     def restore(self, integral: float | None, mode: str | None) -> None:
         if integral is not None and math.isfinite(integral):
@@ -243,10 +269,11 @@ class SetpointController:
             else:
                 self._off_since = now - self.params.min_off_s
         elif on != self._prev_on:
-            demand_now = self._actual_demand(unit, mode)
+            demand_now = None if self._hard_off else self._actual_demand(unit, mode)
             ml = self.learned.mode(mode)
             if on:
                 self._on_since, self._off_since = now, None
+                self._run_requested = self._start_requested
                 last = self._last_demand
                 if demand_now is not None and last is not None and demand_now - last <= 1.5:
                     # It started somewhere between the last demand and now.
@@ -255,6 +282,17 @@ class SetpointController:
                     ml.starts_seen += 1
             else:
                 self._off_since, self._on_since = now, None
+                if (
+                    self._hard_off
+                    and self._floor_since is not None
+                    and self._hard_off_since is not None
+                    and self._floor_demand is not None
+                    and self._hard_off_since - self._floor_since >= 300
+                ):
+                    # It kept running for minutes at our 'stop' demand and only
+                    # stopped on the hard off: its stop point is lower still.
+                    ml.stop_threshold = min(ml.stop_threshold, self._floor_demand - 0.25)
+                    self._floor_since = None
                 if demand_now is not None and not self._defrosting:
                     # The unit stopped somewhere between the last demand and now.
                     seen = demand_now
@@ -262,7 +300,7 @@ class SetpointController:
                         seen = (self._last_demand + demand_now) / 2
                     ml.stop_threshold = _ema(ml.stop_threshold, seen, ml.stops_seen)
                     ml.stops_seen += 1
-            ml.stop_threshold = max(-4.0, min(3.0, ml.stop_threshold))
+            ml.stop_threshold = max(-12.0, min(3.0, ml.stop_threshold))
             ml.start_threshold = max(ml.stop_threshold + 0.5, min(5.0, ml.start_threshold))
         self._prev_on = on
 
@@ -350,6 +388,7 @@ class SetpointController:
 
         reason = R_PID
         freeze = False
+        hold_off = False
 
         self._defrosting = self._detect_defrost(unit, room, mode, run_s)
         if self._defrosting:
@@ -371,6 +410,22 @@ class SetpointController:
 
         demand = max(floor, min(ceiling, raw))
 
+        # Room well past target: stop the unit outright. Some units (TCL/Rheem in
+        # heat) read their own sensor several degrees warm, restart by themselves
+        # at any demand above the stop point we've learned so far, and then run
+        # near full speed. The setpoint limit is the only reliable off.
+        if not self._hard_off:
+            at_floor = bool(on) and self._last_demand is not None and self._last_demand <= floor + 0.01
+            if at_floor and self._floor_since is None:
+                self._floor_since, self._floor_demand = now, self._last_demand
+            elif not at_floor:
+                self._floor_since = None
+        hard_off = (
+            forced_demand is None
+            and not self._defrosting
+            and error <= -(p.restart_hysteresis + p.hard_off_margin)
+        )
+
         # Probe: if we're asking for a stop (or start) and the unit ignores it,
         # our threshold estimate is off. Walk it toward the unit's real one.
         probe = p.probe_rate * dt_h
@@ -385,7 +440,7 @@ class SetpointController:
             and actual <= floor + 0.25
             and not self._defrosting
         ):
-            ml.stop_threshold = max(-4.0, ml.stop_threshold - probe)
+            ml.stop_threshold = max(-12.0, ml.stop_threshold - probe)
         if (
             forced_demand is None
             and on is False
@@ -410,34 +465,57 @@ class SetpointController:
             else:
                 demand = self._last_demand
             freeze = True
-        # Short-cycle guard.
-        elif on and run_s is not None and run_s < p.min_run_s and demand < idle:
+        elif hard_off:
+            demand = min(demand, floor)
+            reason = R_TOO_WARM if s > 0 else R_TOO_COOL
+            freeze = freeze or eff_error < 0
+            self._start_requested = False
+        # Short-cycle guard, only for runs we asked for. If the unit started by
+        # itself, holding it on just adds heat (or cold) nobody wanted.
+        elif (
+            on
+            and self._run_requested
+            and run_s is not None
+            and run_s < p.min_run_s
+            and demand < idle
+        ):
             demand = idle
             reason = R_MIN_RUN
             freeze = freeze or eff_error < 0
         elif on is False:
             want_start = demand > ml.stop_threshold and error >= p.restart_hysteresis
+            self._start_requested = False
             if off_s is not None and off_s < p.min_off_s:
                 demand = min(demand, floor)
                 reason = R_MIN_OFF
                 freeze = True
+                hold_off = True
             elif not want_start:
                 demand = min(demand, floor)
                 reason = R_WAIT_RESTART
                 freeze = freeze or eff_error > 0
+                hold_off = True
             else:
                 # Make sure the unit actually sees enough demand to start.
                 demand = max(demand, ml.start_threshold + 0.25)
+                self._start_requested = True
         elif on and reason == R_PID and abs(demand - idle) < 0.25:
             reason = R_IDLE
 
         if self._defrosting and self._last_cmd is not None:
             setpoint = self._last_cmd
+        elif hard_off or hold_off:
+            # Straight to the limit, not rate limited, so the unit stops now and
+            # can't restart by itself while we wait.
+            setpoint = p.min_setpoint if s > 0 else p.max_setpoint
         else:
             base = unit.unit_temp if unit.unit_temp is not None else room
             # When asking for a stop, round away from demand so the unit
             # really sees it; otherwise round to nearest.
             toward = -s if demand <= floor + 1e-9 else None
+            if self._hard_off:
+                # Leaving a hard off: jump, don't crawl up from the limit.
+                self._last_cmd = None
             setpoint = self._limit(base + s * demand, toward)
 
         if not freeze and dt_h > 0:
@@ -449,6 +527,9 @@ class SetpointController:
         self._last_error = error
         self._last_cmd = setpoint
         self._last_demand = demand
+        if hard_off and not self._hard_off:
+            self._hard_off_since = now
+        self._hard_off = hard_off or hold_off
 
         decision = Decision(
             setpoint=setpoint,
@@ -460,6 +541,7 @@ class SetpointController:
             d=round(d_term, 3),
             ff=round(ff, 3),
             idle=round(idle, 3),
+            unit_off=bool(hard_off or hold_off),
         )
         self.history.append(
             {

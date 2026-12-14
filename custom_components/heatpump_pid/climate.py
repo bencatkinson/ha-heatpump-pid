@@ -61,6 +61,7 @@ from .const import (
     CONF_POWER,
     CONF_ROOM_SENSOR,
     CONF_SENSOR_TIMEOUT,
+    CONF_STRATEGY,
     CONF_UNIT_TEMP,
     CONF_UPDATE_INTERVAL,
     DEFAULTS,
@@ -85,12 +86,18 @@ from .controller import (
     SetpointController,
     UnitState,
 )
+from .effort import STRATEGY_DEMAND, STRATEGY_EFFORT, EffortController
 from .tuner import DONE, AutoTuner, TunerConfig
 
 _LOGGER = logging.getLogger(__name__)
 
 REGULATED = {HVACMode.HEAT: HEAT, HVACMode.COOL: COOL}
 COMMAND_GRACE_S = 120  # ignore unit setpoint changes this soon after we sent one
+# Ignore unit mode changes this soon after we changed its mode: the ESP can
+# publish the old mode once more before the unit applies the new one.
+MODE_GRACE_S = 60
+MODE_RETRY_S = 20  # resend a mode the unit hasn't taken after this long
+SEND_GAP_S = 10  # keep setpoint commands this far from a mode command
 
 
 def _float(state: State | None, attr: str | None = None) -> float | None:
@@ -172,10 +179,17 @@ class HeatPumpPidClimate(ClimateEntity, RestoreEntity):
             "manufacturer": "Heat Pump PID",
             "model": "Setpoint PID controller",
         }
-        self.controller = SetpointController(
-            build_params(self._opts), Learned.from_dict(stored.get("learned"))
+        # Effort strategy whenever we can see what the compressor is doing; it
+        # never uses the unit's own (often badly offset) temperature.
+        self._strategy = self._opts.get(CONF_STRATEGY) or (
+            STRATEGY_EFFORT
+            if self._opts.get(CONF_POWER) or self._opts.get(CONF_COMPRESSOR_FREQ)
+            else STRATEGY_DEMAND
         )
-        self.controller.restore(stored.get("integral"), stored.get("mode"))
+        cls = EffortController if self._strategy == STRATEGY_EFFORT else SetpointController
+        self.controller = cls(build_params(self._opts), Learned.from_dict(stored.get("learned")))
+        same = stored.get("strategy", STRATEGY_DEMAND) == self._strategy
+        self.controller.restore(stored.get("integral") if same else None, stored.get("mode"))
         self.tuner = AutoTuner()
         self._tune_results: dict[str, Any] = dict(stored.get("tune_results") or {})
 
@@ -187,6 +201,10 @@ class HeatPumpPidClimate(ClimateEntity, RestoreEntity):
         self._last_sent: float | None = None
         self._last_sent_at = 0.0
         self._override_until: datetime | None = None
+        self._parked = False  # we switched the unit off while holding it off
+        self._restore_mode: HVACMode | None = None  # switching it back, not confirmed yet
+        self._mode_cmd_at = -1e9
+        self._presend_at: float | None = None  # setpoint sent ahead of an unpark
         self._unsubs: list[Any] = []
         self._applied: set[str] = set()
 
@@ -202,7 +220,7 @@ class HeatPumpPidClimate(ClimateEntity, RestoreEntity):
             if last.state in [m.value for m in self.hvac_modes]:
                 self._attr_hvac_mode = HVACMode(last.state)
         elif hp is not None:
-            if hp.state in [m.value for m in self.hvac_modes]:
+            if hp.state in [m.value for m in self.hvac_modes] and hp.state != HVACMode.OFF:
                 self._attr_hvac_mode = HVACMode(hp.state)
             if (t := _float(hp, ATTR_TEMPERATURE)) is not None:
                 self._attr_target_temperature = t
@@ -308,6 +326,7 @@ class HeatPumpPidClimate(ClimateEntity, RestoreEntity):
             "serial_link_ok": self._link_ok(),
             "heatpump_entity": self._heatpump,
             "unit_setpoint_sent": self._last_sent,
+            "unit_switched_off": self._parked,
             "control_state": self._control_state(),
             "override_until": self._override_until.isoformat() if self._override_until else None,
             "compressor_run_minutes": round(run_s / 60, 1) if run_s is not None else None,
@@ -324,11 +343,27 @@ class HeatPumpPidClimate(ClimateEntity, RestoreEntity):
             "heat_ki": c.params.gains(HEAT)[1],
             "cool_kp": c.params.gains(COOL)[0],
             "cool_ki": c.params.gains(COOL)[1],
+            "control_strategy": self._strategy,
             "autotune_state": self.tuner.state,
             "autotune_message": self.tuner.message or None,
             "autotune_last_heat": self._tune_results.get(HEAT),
             "autotune_last_cool": self._tune_results.get(COOL),
         }
+        if isinstance(c, EffortController):
+            ml = c.learned.mode(c.mode or HEAT)
+            attrs.update(
+                effort=None if c.effort is None else round(c.effort, 3),
+                effort_target=c.last_effort_target,
+                setpoint_unquantised=None if c.internal_setpoint is None else round(c.internal_setpoint, 2),
+                learned_min_effort=round(ml.min_effort, 3),
+                learned_hold_setpoint=None if ml.hold_setpoint is None else round(ml.hold_setpoint, 2),
+                learned_stop_setpoint=None if ml.stop_setpoint is None else round(ml.stop_setpoint, 2),
+                learned_start_offset=round(ml.start_offset, 2),
+                soft_start_offset=round(c.start_bias, 2),
+                soft_start_holding=c.ramp_holding,
+                room_trend=None if c.room_trend is None else round(c.room_trend, 2),
+                learned_max_power=c.learned.max_power,
+            )
         if (d := self._decision) is not None:
             attrs.update(
                 error=d.error,
@@ -367,12 +402,14 @@ class HeatPumpPidClimate(ClimateEntity, RestoreEntity):
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         hvac_mode = HVACMode(hvac_mode)
         self._cancel_tune("mode changed")
+        self._parked = False
+        self._restore_mode = None
         self._attr_hvac_mode = hvac_mode
         self._override_until = None
         self.controller.reset()
         hp = self._hp_state
         if hp is None or hp.state != hvac_mode.value:
-            await self._call(SERVICE_SET_HVAC_MODE, {ATTR_HVAC_MODE: hvac_mode.value})
+            await self._set_unit_mode(hvac_mode)
         await self._async_control()
 
     async def async_turn_on(self) -> None:
@@ -414,6 +451,10 @@ class HeatPumpPidClimate(ClimateEntity, RestoreEntity):
         self, step_size: float | None = None, aggressiveness: float | None = None
     ) -> None:
         """Run a step test in the current mode and set that mode's gains."""
+        if self._strategy == STRATEGY_EFFORT:
+            raise HomeAssistantError(
+                "Auto-tune is for the demand strategy; the effort strategy tunes itself"
+            )
         if self.hvac_mode not in REGULATED:
             raise HomeAssistantError("Set the thermostat to heat or cool before auto-tuning")
         if self.target_temperature is None:
@@ -461,8 +502,16 @@ class HeatPumpPidClimate(ClimateEntity, RestoreEntity):
         """Mirror mode changes made at the unit, and spot manual setpoint overrides."""
         if new is None or new.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
             return
-        if old is not None and old.state != new.state and new.state != self.hvac_mode.value:
+        if old is None or old.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            return  # the unit coming back (HA or ESP restart), not a change made at it
+        if old.state != new.state and new.state != self.hvac_mode.value:
+            if self._parked and new.state == HVACMode.OFF:
+                return  # our own park, not a change made at the unit
+            if time.monotonic() - self._mode_cmd_at < MODE_GRACE_S:
+                return  # echo of the unit's old mode right after our command
             try:
+                self._parked = False
+                self._restore_mode = None
                 self._attr_hvac_mode = HVACMode(new.state)
                 self._cancel_tune("mode changed at the unit")
                 self.controller.reset()
@@ -474,7 +523,12 @@ class HeatPumpPidClimate(ClimateEntity, RestoreEntity):
             return
         new_sp = _float(new, ATTR_TEMPERATURE)
         old_sp = _float(old, ATTR_TEMPERATURE) if old else None
-        recent = time.monotonic() - self._last_sent_at < COMMAND_GRACE_S
+        recent = (
+            time.monotonic() - self._last_sent_at < COMMAND_GRACE_S
+            or time.monotonic() - self._mode_cmd_at < COMMAND_GRACE_S
+            or self._parked
+            or self._restore_mode is not None
+        )  # a mode change makes the unit republish its setpoint, sometimes rounded
         if new_sp is None or new_sp == old_sp or recent or new_sp == self._last_sent:
             return
         minutes = float(self._opts[CONF_OVERRIDE_MINUTES])
@@ -555,6 +609,7 @@ class HeatPumpPidClimate(ClimateEntity, RestoreEntity):
             return
         if self._override_until:
             if dt_util.utcnow() < self._override_until:
+                await self._unpark(mode)
                 self.async_write_ha_state()
                 return
             self._override_until = None
@@ -564,6 +619,7 @@ class HeatPumpPidClimate(ClimateEntity, RestoreEntity):
         self._fallback_reason = self._room_problem()
         if self._fallback_reason:
             self._cancel_tune(self._fallback_reason)
+            await self._unpark(mode)
             await self._send(self.controller.fallback(target))
             self.async_write_ha_state()
             return
@@ -590,7 +646,13 @@ class HeatPumpPidClimate(ClimateEntity, RestoreEntity):
             now, cmode, target, self.current_temperature, unit, forced_demand=forced
         )
         self._decision = decision
-        await self._send(decision.setpoint)
+        if decision.unit_off and not self.tuner.running:
+            # Mode only. Two commands back to back collide on the unit's serial
+            # line and it takes neither, so the setpoint waits until it's back on.
+            await self._park()
+        else:
+            await self._unpark(mode, decision.setpoint)
+            await self._send(decision.setpoint)
         if (
             self.tuner.state == DONE
             and self.tuner.result is not None
@@ -612,7 +674,62 @@ class HeatPumpPidClimate(ClimateEntity, RestoreEntity):
         # Writing the options reloads the entry with the new gains.
         await self.async_set_tuning(mode=result.mode, kp=result.kp, ki=result.ki)
 
+    async def _park(self) -> None:
+        """Switch the unit off; the setpoint limit alone doesn't stop every unit."""
+        hp = self._hp_state
+        self._parked = True
+        self._restore_mode = None
+        if hp is not None and hp.state != HVACMode.OFF and self._mode_retry_due():
+            _LOGGER.debug("%s: switching the unit off while holding off", self.entity_id)
+            await self._set_unit_mode(HVACMode.OFF)
+
+    async def _unpark(self, mode: HVACMode, setpoint: float | None = None) -> None:
+        """Put the unit back in our mode, and keep at it until it reports it.
+
+        With a setpoint, send that first and the mode a little later: the unit
+        picks its power in the first minute of a run, so it must start at our
+        (soft-start) setpoint, not the one it had before it was parked. The two
+        can't go back to back; they collide on the unit's serial line.
+        """
+        if self._parked:
+            self._parked = False
+            self._restore_mode = mode
+            self._mode_cmd_at = -1e9
+            self._presend_at = None
+        if self._restore_mode is None:
+            return
+        hp = self._hp_state
+        if hp is not None and hp.state == mode.value:
+            # Only trust it once the window for a stale echo has passed.
+            if time.monotonic() - self._mode_cmd_at >= MODE_GRACE_S:
+                self._restore_mode = None
+                self._presend_at = None
+        elif self._mode_retry_due():
+            now = time.monotonic()
+            if setpoint is not None and self._presend_at is None:
+                current = _float(hp, ATTR_TEMPERATURE)
+                self._presend_at = now
+                if current is None or abs(current - setpoint) >= 0.05:
+                    _LOGGER.debug("%s: setting %s before switching the unit on", self.entity_id, setpoint)
+                    self._last_sent = setpoint
+                    self._last_sent_at = now
+                    await self._call(SERVICE_SET_TEMPERATURE, {ATTR_TEMPERATURE: setpoint})
+                    return
+            if self._presend_at is not None and now - self._presend_at < SEND_GAP_S:
+                return
+            _LOGGER.debug("%s: switching the unit back to %s", self.entity_id, mode)
+            await self._set_unit_mode(mode)
+
+    def _mode_retry_due(self) -> bool:
+        return time.monotonic() - self._mode_cmd_at >= MODE_RETRY_S
+
+    async def _set_unit_mode(self, mode: HVACMode) -> None:
+        self._mode_cmd_at = time.monotonic()
+        await self._call(SERVICE_SET_HVAC_MODE, {ATTR_HVAC_MODE: mode.value})
+
     async def _send(self, setpoint: float) -> None:
+        if time.monotonic() - self._mode_cmd_at < SEND_GAP_S:
+            return  # a mode command just went out; send this on the next update
         current = _float(self._hp_state, ATTR_TEMPERATURE)
         if current is not None and abs(current - setpoint) < 0.05:
             self._last_sent = setpoint
@@ -636,6 +753,7 @@ class HeatPumpPidClimate(ClimateEntity, RestoreEntity):
                 "learned": self.controller.learned.as_dict(),
                 "integral": self.controller.integral,
                 "mode": self.controller.mode,
+                "strategy": self._strategy,
                 "tune_results": self._tune_results,
             }
 

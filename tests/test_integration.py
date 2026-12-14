@@ -91,7 +91,13 @@ async def _setup(hass, **options):
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={"name": "Office", "heatpump_entity": HP},
-        options={**DEFAULTS, "room_sensor": ROOM, "compressor_freq_sensor": HZ, **options},
+        options={
+            **DEFAULTS,
+            "room_sensor": ROOM,
+            "compressor_freq_sensor": HZ,
+            "control_strategy": "demand",
+            **options,
+        },
         unique_id=HP,
     )
     entry.add_to_hass(hass)

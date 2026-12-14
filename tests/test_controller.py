@@ -79,11 +79,13 @@ def test_cooling_settles_near_target():
 
 def test_learns_stop_threshold():
     ctrl = SetpointController()
-    # Light load: the unit has to cycle, which teaches the controller.
-    unit = FakeInverter(HEAT, room=20.0, outdoor=18.0, stop=-2.0, start=0.0)
+    # Light load: the unit has to cycle, which teaches the controller. Its stop
+    # point must sit above the floor we send, or only the hard off stops it and
+    # those stops are (deliberately) not learned from.
+    unit = FakeInverter(HEAT, room=20.0, outdoor=18.0, stop=-0.5, start=0.5)
     run(ctrl, unit, 21.0, 12)
     assert ctrl.learned.heat.stops_seen > 0
-    assert -3.0 < ctrl.learned.heat.stop_threshold < -0.5
+    assert -1.5 < ctrl.learned.heat.stop_threshold < 0.0
     assert ctrl.learned.max_hz > 0
 
 
@@ -92,8 +94,8 @@ def test_min_run_holds_compressor_on():
     ctrl = SetpointController(p)
     # Prime: compressor was off.
     ctrl.update(0, HEAT, 21.0, 20.0, UnitState(unit_temp=21, unit_setpoint=21, hz=0))
-    # It just started, and the room is now well above target.
-    d = ctrl.update(60, HEAT, 21.0, 23.0, UnitState(unit_temp=24, unit_setpoint=22, hz=40))
+    # It just started, and the room is above target, but not by enough for a hard off.
+    d = ctrl.update(60, HEAT, 21.0, 21.4, UnitState(unit_temp=24, unit_setpoint=22, hz=40))
     assert d.reason == R_MIN_RUN
     assert d.demand >= ctrl.learned.heat.stop_threshold + p.idle_margin - 1e-9
 
@@ -112,7 +114,8 @@ def test_setpoint_quantised_clamped_and_rate_limited():
     ctrl = SetpointController(p)
     first = ctrl.update(0, HEAT, 30.0, 10.0, UnitState(unit_temp=30, unit_setpoint=20, hz=50))
     assert first.setpoint == 31.0
-    second = ctrl.update(60, HEAT, 16.0, 30.0, UnitState(unit_temp=16, unit_setpoint=31, hz=50))
+    # Room just past target (short of a hard off), unit reads cold: it wants far lower.
+    second = ctrl.update(60, HEAT, 30.0, 30.3, UnitState(unit_temp=16, unit_setpoint=31, hz=50))
     assert second.setpoint == 30.0  # only one degree per update
     assert float(second.setpoint).is_integer()
 

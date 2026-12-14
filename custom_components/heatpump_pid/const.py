@@ -37,6 +37,7 @@ CONF_SENSOR_TIMEOUT = "sensor_timeout"
 CONF_OVERRIDE_MINUTES = "override_minutes"
 CONF_MIN_RUN = "min_run_minutes"
 CONF_MIN_OFF = "min_off_minutes"
+CONF_STRATEGY = "control_strategy"  # "effort" or "demand"; blank = effort if power/Hz known
 
 # Tuning options (map 1:1 onto ControllerParams fields)
 TUNING_FIELDS = {
