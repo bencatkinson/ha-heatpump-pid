@@ -69,6 +69,13 @@ MAX_START_OFFSET = 6.0
 # learned far above that came from the room being warm, not from the unit.
 MAX_STOP_ABOVE_TARGET = 2.5
 MAX_HOLD_ABOVE_TARGET = 3.5
+# Overshoot control. The room lags the unit by ~20 minutes, so by the time it
+# reaches target the heat already on its way carries it well past.
+EFFORT_KD = 0.6  # effort removed per °C/h the room is moving toward (past) target
+UNWIND = 3.0  # integral falls this many times faster than it rises
+# Units step between a few discrete power levels. Once the unit has stepped up,
+# more than this above the hold setpoint only winds the setpoint up.
+MAX_SP_ABOVE_HOLD = 2.5
 
 
 class EffortController(SetpointController):
@@ -224,13 +231,17 @@ class EffortController(SetpointController):
 
         self._defrosting = self._detect_defrost(unit, room, mode, run_s)
 
-        # Outer loop: room PI -> effort target.
+        # Outer loop: room PID -> effort target. The D term acts on the room's
+        # trend, so a room already warming toward target asks for less.
         p_term = p.effort_kp * eff_error
-        u_raw = p_term + self.integral
+        d_term = -EFFORT_KD * self.room_trend if self.room_trend is not None else 0.0
+        u_raw = p_term + self.integral + d_term
         u = max(0.0, min(1.0, u_raw))
         freeze = self._defrosting
         if (u_raw >= 1.0 and eff_error > 0) or (u_raw <= 0.0 and eff_error < 0):
             freeze = True
+        if eff_error > 0 and d_term < 0 and u_raw < self.integral:
+            freeze = True  # already heading to target: don't add more push
 
         too_far = error <= -(p.restart_hysteresis + p.hard_off_margin)
         reason = R_PID
@@ -383,6 +394,19 @@ class EffortController(SetpointController):
                     reason = R_IDLE if reason == R_PID else reason
             elif not on and self._start_at is not None and now - self._start_at > START_NUDGE_S and dt_h > 0:
                 self._sp += s * p.sp_rate * 0.5 * dt_h  # coax a start
+            if ml.hold_setpoint is not None and on and not self._defrosting:
+                if error <= -p.deadband and s * (self._sp - ml.hold_setpoint) > 0:
+                    # Room past target: drop straight back to the setpoint that
+                    # holds it, instead of crawling down from a wound-up one.
+                    self._sp = ml.hold_setpoint
+                cap = ml.hold_setpoint + s * MAX_SP_ABOVE_HOLD
+                # Only once it has stepped up: a unit still at its lowest level
+                # needs the setpoint higher yet before it will.
+                stepped_up = effort is not None and effort > ml.min_effort + 0.12
+                if stepped_up and s * (self._sp - cap) >= 0:
+                    self._sp = cap
+                    if eff_error > 0:
+                        freeze = True  # the unit is giving all it will
             # Don't sink below the point where it stops by itself.
             if ml.stop_setpoint is not None:
                 floor = ml.stop_setpoint + s * p.setpoint_step
@@ -409,7 +433,8 @@ class EffortController(SetpointController):
                 setpoint = self._limit(wanted, toward=s if bias > 0 and on else None)
 
         if not freeze and dt_h > 0:
-            self.integral += p.effort_ki * eff_error * dt_h
+            rate = p.effort_ki * (UNWIND if eff_error < 0 else 1.0)
+            self.integral += rate * eff_error * dt_h
             self.integral = max(0.0, min(1.0, self.integral))
 
         self._last_t = now
@@ -427,6 +452,7 @@ class EffortController(SetpointController):
             error=round(error, 3),
             p=round(p_term, 3),
             i=round(self.integral, 3),
+            d=round(d_term, 3),
             idle=round(ml.min_effort, 3),
             unit_off=want_off,
         )

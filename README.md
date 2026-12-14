@@ -53,6 +53,23 @@ the temperature it measures itself. The integration calls that the *demand*.
 
 Dry, fan and auto modes are passed straight through without regulation.
 
+### Effort strategy (default when power or frequency is known)
+
+Instead of trusting the unit's own temperature, the effort strategy steers by
+what the compressor is actually doing (power, else frequency): a room PID sets
+an effort target and the setpoint is nudged until the unit delivers it. Since
+0.3.7 it also:
+
+- eases off as soon as the room is heading toward target (trend damping), so
+  the heat already on its way doesn't carry it past;
+- unwinds three times faster than it builds up once the room is over target;
+- drops straight back to the learned hold setpoint when the room passes target;
+- stops raising the setpoint once the unit has stepped up to its high level and
+  is more than 2.5 °C above the hold setpoint, because higher only winds up.
+
+`tests/office_plant.py` is a model of the office unit fitted to logged data;
+`tests/test_effort.py` checks the controller against it.
+
 ## Install
 
 1. In HACS, open the menu, choose **Custom repositories**, add
